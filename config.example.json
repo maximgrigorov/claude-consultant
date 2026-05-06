@@ -1,0 +1,19 @@
+{
+  "custom_patterns": [
+    {
+      "name": "internal_host",
+      "regex": "(?i)\\b[a-z][a-z0-9-]*\\.internal\\.corp\\b",
+      "token_prefix": "INTERNAL_HOST"
+    },
+    {
+      "name": "aws_account_id",
+      "regex": "\\b\\d{12}\\b",
+      "token_prefix": "AWS_ACCOUNT"
+    },
+    {
+      "name": "slack_webhook",
+      "regex": "https://hooks\\.slack\\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
+      "token_prefix": "SLACK_WEBHOOK"
+    }
+  ]
+}

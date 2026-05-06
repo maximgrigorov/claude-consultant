@@ -1,0 +1,30 @@
+[Unit]
+Description=Claude Consultant MCP/HTTP Server
+After=network.target
+Documentation=https://github.com/anthropics/claude-code
+
+[Service]
+Type=simple
+User=mgrigorov
+Group=mgrigorov
+WorkingDirectory=/home/mgrigorov/claude-consultant
+
+EnvironmentFile=/home/mgrigorov/claude-consultant/.env
+
+ExecStart=/home/mgrigorov/claude-consultant/venv/bin/claude-consultant --http
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/mgrigorov/claude-consultant/logs
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

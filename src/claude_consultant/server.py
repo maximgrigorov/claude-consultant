@@ -1,0 +1,401 @@
+"""Main entrypoint.
+
+Usage:
+    claude-consultant           # stdio MCP server (default)
+    claude-consultant --http    # HTTP server on port 8765
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+def _setup_logging(log_dir: Path, log_level: str) -> logging.Logger:
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    file_handler = logging.FileHandler(log_dir / "server.log")
+    file_handler.setFormatter(fmt)
+
+    sanitization_handler = logging.FileHandler(log_dir / "sanitization.log")
+    sanitization_handler.setFormatter(fmt)
+    sanitization_handler.addFilter(lambda r: r.name.endswith("sanitizer"))
+
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, log_level, logging.INFO))
+    root.addHandler(file_handler)
+
+    san_logger = logging.getLogger("claude_consultant.sanitizer")
+    san_logger.addHandler(sanitization_handler)
+
+    return logging.getLogger("claude_consultant.server")
+
+
+class _ExchangeLog:
+    """Appends full sanitized request/response pairs to logs/requests.log.
+
+    Each entry is human-readable plain text with clear section separators.
+    The log contains only sanitized data — no secrets are ever written here.
+    """
+
+    _WIDE = "═" * 72
+    _THIN = "─" * 40
+
+    def __init__(self, log_dir: Path) -> None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self._path = log_dir / "requests.log"
+
+    def record(
+        self,
+        *,
+        mode: str,
+        problem: str,
+        context: str,
+        response: str | None,
+        elapsed_s: float,
+        n_subs: int,
+        error: str | None = None,
+    ) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        sub_note = (
+            f"{n_subs} substitution{'s' if n_subs != 1 else ''}"
+            if n_subs else "no substitutions"
+        )
+        status = "ERROR" if error else "OK"
+
+        lines: list[str] = [
+            "",
+            self._WIDE,
+            f"{now}  [{mode.upper()}]  {sub_note}  status={status}  elapsed={elapsed_s:.2f}s",
+            self._WIDE,
+            "",
+            "PROBLEM",
+            self._THIN,
+            problem.strip(),
+        ]
+
+        if context.strip():
+            lines += [
+                "",
+                "CONTEXT",
+                self._THIN,
+                context.strip(),
+            ]
+
+        if error:
+            lines += [
+                "",
+                "ERROR",
+                self._THIN,
+                error,
+            ]
+        else:
+            lines += [
+                "",
+                "RESPONSE",
+                self._THIN,
+                (response or "").strip(),
+            ]
+
+        lines.append("")
+
+        entry = "\n".join(lines)
+        with open(self._path, "a", encoding="utf-8") as fh:
+            fh.write(entry + "\n")
+
+
+def _run_mcp(cfg: object) -> None:  # cfg: Config
+    """Run the MCP stdio server."""
+    import mcp.server.stdio
+    from mcp.server import Server
+    from mcp.types import Tool, TextContent
+    import mcp.types as types
+    import asyncio
+
+    from claude_consultant.claude_client import consult
+    from claude_consultant.sanitizer import Sanitizer
+
+    log = logging.getLogger("claude_consultant.server")
+    san_log = logging.getLogger("claude_consultant.sanitizer")
+    custom = [
+        (cp.name, cp.regex, cp.token_prefix)
+        for cp in (cfg.custom_patterns or [])  # type: ignore[attr-defined]
+    ]
+    sanitizer = Sanitizer(custom_patterns=custom or None)
+    exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
+
+    server = Server("claude-consultant")
+
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        return [
+            Tool(
+                name="consult_claude",
+                description=(
+                    "Escalate to a senior engineer (Claude Sonnet) for help with: "
+                    "networking (BGP/OSPF/WireGuard/IPsec/RouterOS 7), Linux sysadmin, "
+                    "software development (Python/Go/Bash/C), DevOps/SRE, Docker, "
+                    "Kubernetes, CI/CD, Ansible, Terraform, observability. "
+                    "Use for diagnosis, implementation plans, and architectural guidance "
+                    "when you are uncertain or stuck. "
+                    "Sensitive data is automatically sanitized before forwarding."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "problem": {
+                            "type": "string",
+                            "description": (
+                                "The problem to diagnose, the feature to implement, "
+                                "or the plan you need. Be specific."
+                            ),
+                        },
+                        "context": {
+                            "type": "string",
+                            "description": (
+                                "Optional: sanitized config snippets, error output, "
+                                "logs, or existing code that is relevant."
+                            ),
+                            "default": "",
+                        },
+                    },
+                    "required": ["problem"],
+                },
+            )
+        ]
+
+    @server.call_tool()
+    async def call_tool(
+        name: str, arguments: dict[str, object]
+    ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
+        if name != "consult_claude":
+            raise ValueError(f"Unknown tool: {name}")
+
+        problem = str(arguments.get("problem", ""))
+        context = str(arguments.get("context", ""))
+
+        if not problem.strip():
+            raise ValueError("'problem' must not be empty")
+
+        clean_problem, p_subs = sanitizer.sanitize(problem)
+        clean_context, c_subs = sanitizer.sanitize(context)
+
+        all_subs = p_subs + c_subs
+        if all_subs:
+            for sub in all_subs:
+                san_log.info(
+                    "sanitized %s at pos %d-%d: replaced %r with %s",
+                    sub.pattern_type, sub.start, sub.end, sub.original[:20], sub.token,
+                )
+        else:
+            san_log.debug("no sensitive data detected in request")
+
+        log.info(
+            "calling Claude API (problem len=%d, context len=%d, subs=%d)",
+            len(clean_problem), len(clean_context), len(all_subs),
+        )
+
+        t0 = time.perf_counter()
+        try:
+            answer = consult(
+                problem=clean_problem,
+                context=clean_context,
+                api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
+                max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
+            )
+        except Exception as exc:
+            elapsed = time.perf_counter() - t0
+            log.error("Claude API call failed: %s", exc)
+            exchange_log.record(
+                mode="mcp",
+                problem=clean_problem,
+                context=clean_context,
+                response=None,
+                elapsed_s=elapsed,
+                n_subs=len(all_subs),
+                error=str(exc),
+            )
+            raise
+
+        elapsed = time.perf_counter() - t0
+        log.info("Claude responded (%d chars, %.2fs)", len(answer), elapsed)
+        exchange_log.record(
+            mode="mcp",
+            problem=clean_problem,
+            context=clean_context,
+            response=answer,
+            elapsed_s=elapsed,
+            n_subs=len(all_subs),
+        )
+        return [TextContent(type="text", text=answer)]
+
+    async def main_async() -> None:
+        async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                server.create_initialization_options(),
+            )
+
+    asyncio.run(main_async())
+
+
+# Module-level Pydantic models so FastAPI can resolve them via get_type_hints()
+try:
+    from pydantic import BaseModel as _BaseModel
+
+    class ConsultRequest(_BaseModel):
+        problem: str
+        context: str = ""
+
+    class ConsultResponse(_BaseModel):
+        answer: str
+        sanitized_fields: int
+
+except ImportError:
+    pass  # pydantic not available in MCP-only installs; HTTP mode will fail at runtime
+
+
+def make_http_app(cfg: object):  # cfg: Config -> FastAPI
+    """Build and return the FastAPI app (does NOT start the server).
+
+    Separated from _run_http so tests can import the app without starting uvicorn.
+    """
+    from fastapi import FastAPI, Depends, HTTPException, status
+    from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+
+    from claude_consultant.claude_client import consult
+    from claude_consultant.sanitizer import Sanitizer
+
+    log = logging.getLogger("claude_consultant.server")
+    san_log = logging.getLogger("claude_consultant.sanitizer")
+    custom = [
+        (cp.name, cp.regex, cp.token_prefix)
+        for cp in (cfg.custom_patterns or [])  # type: ignore[attr-defined]
+    ]
+    sanitizer = Sanitizer(custom_patterns=custom or None)
+    exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
+
+    app = FastAPI(title="Claude Consultant", version="1.0.0")
+    bearer_scheme = HTTPBearer(auto_error=False)
+
+    def verify_token(
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    ) -> None:
+        expected = cfg.consultant_api_token  # type: ignore[attr-defined]
+        if not expected:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="CONSULTANT_API_TOKEN not configured",
+            )
+        if credentials is None or credentials.credentials != expected:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing Bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    @app.post("/consult", response_model=ConsultResponse)
+    async def consult_endpoint(
+        req: ConsultRequest,
+        _: None = Depends(verify_token),
+    ) -> ConsultResponse:
+        if not req.problem.strip():
+            raise HTTPException(status_code=400, detail="'problem' must not be empty")
+
+        clean_problem, p_subs = sanitizer.sanitize(req.problem)
+        clean_context, c_subs = sanitizer.sanitize(req.context)
+
+        all_subs = p_subs + c_subs
+        for sub in all_subs:
+            san_log.info(
+                "sanitized %s at pos %d-%d: replaced %r with %s",
+                sub.pattern_type, sub.start, sub.end, sub.original[:20], sub.token,
+            )
+
+        log.info(
+            "HTTP /consult: %d substitutions, problem len=%d",
+            len(all_subs), len(clean_problem),
+        )
+
+        t0 = time.perf_counter()
+        try:
+            answer = consult(
+                problem=clean_problem,
+                context=clean_context,
+                api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
+                max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
+            )
+        except Exception as exc:
+            elapsed = time.perf_counter() - t0
+            log.error("Claude API call failed: %s", exc)
+            exchange_log.record(
+                mode="http",
+                problem=clean_problem,
+                context=clean_context,
+                response=None,
+                elapsed_s=elapsed,
+                n_subs=len(all_subs),
+                error=str(exc),
+            )
+            raise HTTPException(status_code=502, detail=f"Claude API error: {exc}")
+
+        elapsed = time.perf_counter() - t0
+        log.info("Claude responded (%d chars, %.2fs)", len(answer), elapsed)
+        exchange_log.record(
+            mode="http",
+            problem=clean_problem,
+            context=clean_context,
+            response=answer,
+            elapsed_s=elapsed,
+            n_subs=len(all_subs),
+        )
+        return ConsultResponse(answer=answer, sanitized_fields=len(all_subs))
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    return app
+
+
+def _run_http(cfg: object) -> None:  # cfg: Config
+    """Run the FastAPI HTTP server on port 8765."""
+    import uvicorn
+    app = make_http_app(cfg)
+    uvicorn.run(app, host="0.0.0.0", port=8765, log_level="warning")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Claude Consultant MCP server")
+    parser.add_argument("--http", action="store_true", help="Run HTTP server instead of MCP stdio")
+    args = parser.parse_args()
+
+    from claude_consultant.config import Config
+    try:
+        cfg = Config.from_env()
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    log = _setup_logging(cfg.log_dir, cfg.log_level)
+    mode = "HTTP" if args.http else "MCP stdio"
+    log.info("Starting claude-consultant in %s mode", mode)
+
+    if args.http:
+        if not cfg.consultant_api_token:
+            print("Error: CONSULTANT_API_TOKEN is required for HTTP mode", file=sys.stderr)
+            sys.exit(1)
+        _run_http(cfg)
+    else:
+        _run_mcp(cfg)
+
+
+if __name__ == "__main__":
+    main()
