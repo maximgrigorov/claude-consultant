@@ -2,7 +2,8 @@
 
 Usage:
     claude-consultant           # stdio MCP server (default)
-    claude-consultant --http    # HTTP server on port 8765
+    claude-consultant --http    # HTTP REST server on port 8765
+    claude-consultant --sse     # MCP SSE server on port 8765 (for Cline)
 """
 
 from __future__ import annotations
@@ -110,13 +111,14 @@ class _ExchangeLog:
             fh.write(entry + "\n")
 
 
-def _run_mcp(cfg: object) -> None:  # cfg: Config
-    """Run the MCP stdio server."""
-    import mcp.server.stdio
+def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
+    """Build an MCP Server instance with consult_claude tool registered.
+
+    Returns the mcp.server.Server — caller picks the transport (stdio / SSE).
+    """
     from mcp.server import Server
     from mcp.types import Tool, TextContent
     import mcp.types as types
-    import asyncio
 
     from claude_consultant.claude_client import consult
     from claude_consultant.sanitizer import Sanitizer
@@ -213,7 +215,7 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
             elapsed = time.perf_counter() - t0
             log.error("Claude API call failed: %s", exc)
             exchange_log.record(
-                mode="mcp",
+                mode=mode_label,
                 problem=clean_problem,
                 context=clean_context,
                 response=None,
@@ -226,7 +228,7 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
         elapsed = time.perf_counter() - t0
         log.info("Claude responded (%d chars, %.2fs)", len(answer), elapsed)
         exchange_log.record(
-            mode="mcp",
+            mode=mode_label,
             problem=clean_problem,
             context=clean_context,
             response=answer,
@@ -234,6 +236,16 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
             n_subs=len(all_subs),
         )
         return [TextContent(type="text", text=answer)]
+
+    return server
+
+
+def _run_mcp(cfg: object) -> None:  # cfg: Config
+    """Run the MCP stdio server."""
+    import mcp.server.stdio
+    import asyncio
+
+    server = _build_mcp_server(cfg, mode_label="mcp-stdio")
 
     async def main_async() -> None:
         async with mcp.server.stdio.stdio_server() as (read_stream, write_stream):
@@ -244,6 +256,43 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
             )
 
     asyncio.run(main_async())
+
+
+def _run_sse(cfg: object) -> None:  # cfg: Config
+    """Run the MCP SSE server on port 8765 (for Cline and other MCP clients)."""
+    import uvicorn
+    from mcp.server.sse import SseServerTransport
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Mount, Route
+
+    server = _build_mcp_server(cfg, mode_label="mcp-sse")
+    sse_transport = SseServerTransport("/messages/")
+
+    async def handle_sse(request: Request) -> Response:
+        async with sse_transport.connect_sse(
+            request.scope, request.receive, request._send,
+        ) as streams:
+            await server.run(
+                streams[0],
+                streams[1],
+                server.create_initialization_options(),
+            )
+        return Response()
+
+    async def health(request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    starlette_app = Starlette(
+        routes=[
+            Route("/health", endpoint=health, methods=["GET"]),
+            Route("/sse", endpoint=handle_sse, methods=["GET"]),
+            Mount("/messages/", app=sse_transport.handle_post_message),
+        ],
+    )
+
+    uvicorn.run(starlette_app, host="0.0.0.0", port=8765, log_level="warning")
 
 
 # Module-level Pydantic models so FastAPI can resolve them via get_type_hints()
@@ -374,7 +423,9 @@ def _run_http(cfg: object) -> None:  # cfg: Config
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Claude Consultant MCP server")
-    parser.add_argument("--http", action="store_true", help="Run HTTP server instead of MCP stdio")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--http", action="store_true", help="Run HTTP REST server on port 8765")
+    group.add_argument("--sse", action="store_true", help="Run MCP SSE server on port 8765 (for Cline)")
     args = parser.parse_args()
 
     from claude_consultant.config import Config
@@ -385,15 +436,18 @@ def main() -> None:
         sys.exit(1)
 
     log = _setup_logging(cfg.log_dir, cfg.log_level)
-    mode = "HTTP" if args.http else "MCP stdio"
-    log.info("Starting claude-consultant in %s mode", mode)
 
-    if args.http:
+    if args.sse:
+        log.info("Starting claude-consultant in MCP SSE mode on port 8765")
+        _run_sse(cfg)
+    elif args.http:
         if not cfg.consultant_api_token:
             print("Error: CONSULTANT_API_TOKEN is required for HTTP mode", file=sys.stderr)
             sys.exit(1)
+        log.info("Starting claude-consultant in HTTP mode on port 8765")
         _run_http(cfg)
     else:
+        log.info("Starting claude-consultant in MCP stdio mode")
         _run_mcp(cfg)
 
 

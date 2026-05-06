@@ -11,7 +11,7 @@ WorkingDirectory=/home/mgrigorov/claude-consultant
 
 EnvironmentFile=/home/mgrigorov/claude-consultant/.env
 
-ExecStart=/home/mgrigorov/claude-consultant/venv/bin/claude-consultant --http
+ExecStart=/home/mgrigorov/claude-consultant/venv/bin/claude-consultant --sse
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
