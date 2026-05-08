@@ -267,6 +267,18 @@ def _run_sse(cfg: object) -> None:  # cfg: Config
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Mount, Route
 
+    class _SseResponse(Response):
+        """No-op Response returned after SSE ends.
+
+        connect_sse() already sends the full HTTP response via request._send
+        (EventSourceResponse). Starlette's Route handler would call __call__ on
+        whatever handle_sse returns, which would start a second http.response.start
+        on the same connection and crash uvicorn. Overriding __call__ to a no-op
+        prevents that double-send.
+        """
+        async def __call__(self, scope, receive, send) -> None:  # type: ignore[override]
+            pass
+
     server = _build_mcp_server(cfg, mode_label="mcp-sse")
     sse_transport = SseServerTransport("/messages/")
 
@@ -279,7 +291,7 @@ def _run_sse(cfg: object) -> None:  # cfg: Config
                 streams[1],
                 server.create_initialization_options(),
             )
-        return Response()
+        return _SseResponse()
 
     async def health(request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok"})

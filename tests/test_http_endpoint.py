@@ -25,6 +25,7 @@ def _make_config(tmp_path: Path, api_token: str = "test-secret-token") -> Config
 def _mock_create(answer: str = "Use ospf redistribute."):
     """Return a mock for anthropic.Anthropic(...).messages.create(...)."""
     content = MagicMock()
+    content.type = "text"
     content.text = answer
     msg = MagicMock()
     msg.content = [content]
