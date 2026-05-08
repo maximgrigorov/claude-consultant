@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import anthropic
+from datetime import date
 
-SYSTEM_PROMPT = (
+_SYSTEM_PROMPT_BASE = (
     "You are a senior engineer with deep expertise across networking "
     "(BGP, OSPF, MPLS, WireGuard, IPsec, MikroTik RouterOS 7), Linux system "
     "administration, software development (Python, Go, Bash, C), DevOps, SRE, "
@@ -18,6 +19,10 @@ SYSTEM_PROMPT = (
 )
 
 MODEL = "claude-sonnet-4-6"
+
+
+def _system_prompt() -> str:
+    return f"Today's date is {date.today().isoformat()}. {_SYSTEM_PROMPT_BASE}"
 
 
 def consult(
@@ -36,8 +41,11 @@ def consult(
     message = client.messages.create(
         model=MODEL,
         max_tokens=max_tokens,
-        system=SYSTEM_PROMPT,
+        system=_system_prompt(),
         messages=[{"role": "user", "content": user_content}],
+        tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
     )
 
-    return message.content[0].text  # type: ignore[union-attr]
+    return "\n\n".join(
+        block.text for block in message.content if block.type == "text"  # type: ignore[union-attr]
+    )

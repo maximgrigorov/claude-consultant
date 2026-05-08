@@ -19,12 +19,34 @@ def _make_config(tmp_path):
     )
 
 
+def _make_text_block(text: str) -> MagicMock:
+    block = MagicMock()
+    block.type = "text"
+    block.text = text
+    return block
+
+
+def _make_tool_block(block_type: str) -> MagicMock:
+    block = MagicMock()
+    block.type = block_type
+    return block
+
+
 def _make_fake_response(text: str):
-    """Build a minimal fake anthropic.types.Message."""
-    content_block = MagicMock()
-    content_block.text = text
+    """Build a minimal fake anthropic.types.Message (single text block)."""
     msg = MagicMock()
-    msg.content = [content_block]
+    msg.content = [_make_text_block(text)]
+    return msg
+
+
+def _make_web_search_response(text_parts: list[str]) -> MagicMock:
+    """Fake response with server_tool_use + web_search_tool_result + multiple text blocks."""
+    msg = MagicMock()
+    msg.content = [
+        _make_tool_block("server_tool_use"),
+        _make_tool_block("web_search_tool_result"),
+        *[_make_text_block(part) for part in text_parts],
+    ]
     return msg
 
 
@@ -92,7 +114,8 @@ class TestConsultTool:
             mock_client = MockAnthro.return_value
             mock_client.messages.create.return_value = _make_fake_response("OK")
 
-            from claude_consultant.claude_client import consult, SYSTEM_PROMPT
+            from claude_consultant.claude_client import consult
+            from datetime import date
             consult(
                 problem="test question",
                 context="",
@@ -103,6 +126,7 @@ class TestConsultTool:
         call_kwargs = mock_client.messages.create.call_args[1]
         assert "RouterOS 7" in call_kwargs["system"]
         assert "Do not ask clarifying questions" in call_kwargs["system"]
+        assert date.today().isoformat() in call_kwargs["system"]
 
     @pytest.mark.asyncio
     async def test_context_appended_to_problem(self, tmp_path):
@@ -181,3 +205,55 @@ class TestConsultTool:
         call_kwargs = mock_client.messages.create.call_args[1]
         user_content = call_kwargs["messages"][0]["content"]
         assert WG_KEY not in user_content
+
+    @pytest.mark.asyncio
+    async def test_web_search_tool_passed_to_api(self, tmp_path):
+        cfg = _make_config(tmp_path)
+
+        with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
+            mock_client = MockAnthro.return_value
+            mock_client.messages.create.return_value = _make_fake_response("Answer.")
+
+            from claude_consultant.claude_client import consult
+            consult(problem="test", context="", api_key=cfg.anthropic_api_key, max_tokens=cfg.max_tokens)
+
+        call_kwargs = mock_client.messages.create.call_args[1]
+        tools = call_kwargs["tools"]
+        assert len(tools) == 1
+        assert tools[0]["type"] == "web_search_20250305"
+        assert tools[0]["name"] == "web_search"
+        assert tools[0]["max_uses"] == 3
+
+    @pytest.mark.asyncio
+    async def test_web_search_response_text_extracted(self, tmp_path):
+        """Non-text blocks (server_tool_use, web_search_tool_result) are filtered out."""
+        cfg = _make_config(tmp_path)
+        parts = ["Linux kernel 7.0.4 ", "was released on May 7, 2026."]
+
+        with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
+            mock_client = MockAnthro.return_value
+            mock_client.messages.create.return_value = _make_web_search_response(parts)
+
+            from claude_consultant.claude_client import consult
+            result = consult(problem="latest kernel?", context="", api_key=cfg.anthropic_api_key, max_tokens=cfg.max_tokens)
+
+        assert "server_tool_use" not in result
+        assert "web_search_tool_result" not in result
+        assert "Linux kernel 7.0.4" in result
+        assert "May 7, 2026" in result
+
+    @pytest.mark.asyncio
+    async def test_response_with_only_tool_blocks_returns_empty(self, tmp_path):
+        """If API returns no text blocks, result is empty string (not an exception)."""
+        cfg = _make_config(tmp_path)
+
+        with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
+            mock_client = MockAnthro.return_value
+            msg = MagicMock()
+            msg.content = [_make_tool_block("server_tool_use")]
+            mock_client.messages.create.return_value = msg
+
+            from claude_consultant.claude_client import consult
+            result = consult(problem="test", context="", api_key=cfg.anthropic_api_key, max_tokens=cfg.max_tokens)
+
+        assert result == ""
