@@ -307,7 +307,17 @@ def _run_sse(cfg: object) -> None:  # cfg: Config
             return
 
         if path.startswith("/messages/") and method == "POST":
-            await sse_transport.handle_post_message(scope, receive, send)
+            try:
+                await sse_transport.handle_post_message(scope, receive, send)
+            except Exception as exc:
+                log.debug("handle_post_message error (stale session?): %s", exc)
+                try:
+                    await send({"type": "http.response.start", "status": 400,
+                                "headers": [[b"content-type", b"text/plain"]]})
+                    await send({"type": "http.response.body",
+                                "body": b"Session closed", "more_body": False})
+                except Exception:
+                    pass
             return
 
         await send({"type": "http.response.start", "status": 404,
