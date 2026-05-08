@@ -260,51 +260,61 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
 
 def _run_sse(cfg: object) -> None:  # cfg: Config
     """Run the MCP SSE server on port 8765 (for Cline and other MCP clients)."""
+    import json as _json
     import uvicorn
     from mcp.server.sse import SseServerTransport
-    from starlette.applications import Starlette
-    from starlette.requests import Request
-    from starlette.responses import JSONResponse, Response
-    from starlette.routing import Mount, Route
 
-    class _SseResponse(Response):
-        """No-op Response returned after SSE ends.
-
-        connect_sse() already sends the full HTTP response via request._send
-        (EventSourceResponse). Starlette's Route handler would call __call__ on
-        whatever handle_sse returns, which would start a second http.response.start
-        on the same connection and crash uvicorn. Overriding __call__ to a no-op
-        prevents that double-send.
-        """
-        async def __call__(self, scope, receive, send) -> None:  # type: ignore[override]
-            pass
-
-    server = _build_mcp_server(cfg, mode_label="mcp-sse")
+    mcp_server = _build_mcp_server(cfg, mode_label="mcp-sse")
     sse_transport = SseServerTransport("/messages/")
 
-    async def handle_sse(request: Request) -> Response:
-        async with sse_transport.connect_sse(
-            request.scope, request.receive, request._send,
-        ) as streams:
-            await server.run(
-                streams[0],
-                streams[1],
-                server.create_initialization_options(),
-            )
-        return _SseResponse()
+    async def asgi_app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                event = await receive()
+                if event["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif event["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+            return
 
-    async def health(request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok"})
+        if scope["type"] != "http":
+            return
 
-    starlette_app = Starlette(
-        routes=[
-            Route("/health", endpoint=health, methods=["GET"]),
-            Route("/sse", endpoint=handle_sse, methods=["GET"]),
-            Mount("/messages/", app=sse_transport.handle_post_message),
-        ],
-    )
+        path: str = scope.get("path", "")
+        method: str = scope.get("method", "GET")
 
-    uvicorn.run(starlette_app, host="0.0.0.0", port=8765, log_level="warning")
+        if path == "/health":
+            body = _json.dumps({"status": "ok"}).encode()
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [[b"content-type", b"application/json"]]})
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+            return
+
+        if path == "/sse" and method == "GET":
+            # connect_sse() drives its own HTTP lifecycle (sends http.response.start
+            # and streams http.response.body). We must not send anything after it
+            # returns — the connection is already handled or closed.
+            try:
+                async with sse_transport.connect_sse(scope, receive, send) as streams:
+                    await mcp_server.run(
+                        streams[0],
+                        streams[1],
+                        mcp_server.create_initialization_options(),
+                    )
+            except Exception as exc:
+                log.debug("SSE session ended: %s", exc)
+            return
+
+        if path.startswith("/messages/") and method == "POST":
+            await sse_transport.handle_post_message(scope, receive, send)
+            return
+
+        await send({"type": "http.response.start", "status": 404,
+                    "headers": [[b"content-type", b"text/plain"]]})
+        await send({"type": "http.response.body", "body": b"Not found", "more_body": False})
+
+    uvicorn.run(asgi_app, host="0.0.0.0", port=8765, log_level="warning")
 
 
 # Module-level Pydantic models so FastAPI can resolve them via get_type_hints()
