@@ -3,12 +3,13 @@
 Usage:
     claude-consultant           # stdio MCP server (default)
     claude-consultant --http    # HTTP REST server on port 8765
-    claude-consultant --sse     # MCP SSE server on port 8765 (for Cline)
+    claude-consultant --sse     # MCP SSE server on port 8765 (for Zed/Cline)
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import sys
 import time
@@ -39,11 +40,7 @@ def _setup_logging(log_dir: Path, log_level: str) -> logging.Logger:
 
 
 class _ExchangeLog:
-    """Appends full sanitized request/response pairs to logs/requests.log.
-
-    Each entry is human-readable plain text with clear section separators.
-    The log contains only sanitized data — no secrets are ever written here.
-    """
+    """Appends full sanitized request/response pairs to logs/requests.log."""
 
     _WIDE = "═" * 72
     _THIN = "─" * 40
@@ -111,16 +108,24 @@ class _ExchangeLog:
             fh.write(entry + "\n")
 
 
-def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
-    """Build an MCP Server instance with consult_claude tool registered.
+def _format_substitution_header(subs: list) -> str:
+    """Build a human-readable substitution map header for the MCP response."""
+    if not subs:
+        return ""
+    lines = ["[SANITIZED]"]
+    for sub in subs:
+        lines.append(f"  {sub.token} = {sub.original}")
+    lines.append("")
+    return "\n".join(lines)
 
-    Returns the mcp.server.Server — caller picks the transport (stdio / SSE).
-    """
+
+def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
+    """Build an MCP Server instance with consult_claude tool registered."""
     from mcp.server import Server
     from mcp.types import Tool, TextContent
     import mcp.types as types
 
-    from claude_consultant.claude_client import consult
+    from claude_consultant.claude_client import consult, DEFAULT_MODEL
     from claude_consultant.sanitizer import Sanitizer
 
     log = logging.getLogger("claude_consultant.server")
@@ -132,6 +137,8 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
     sanitizer = Sanitizer(custom_patterns=custom or None)
     exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
 
+    configured_model = cfg.model or DEFAULT_MODEL  # type: ignore[attr-defined]
+
     server = Server("claude-consultant")
 
     @server.list_tools()
@@ -140,13 +147,15 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
             Tool(
                 name="consult_claude",
                 description=(
-                    "Escalate to a senior engineer (Claude Sonnet) for help with: "
-                    "networking (BGP/OSPF/WireGuard/IPsec/RouterOS 7), Linux sysadmin, "
-                    "software development (Python/Go/Bash/C), DevOps/SRE, Docker, "
-                    "Kubernetes, CI/CD, Ansible, Terraform, observability. "
-                    "Use for diagnosis, implementation plans, and architectural guidance "
-                    "when you are uncertain or stuck. "
-                    "Sensitive data is automatically sanitized before forwarding."
+                    "Escalate to a senior DevOps/SRE engineer (Claude) for help with: "
+                    "Linux admin (RHEL/Ubuntu), networking (BGP/OSPF/WireGuard/RouterOS 7), "
+                    "Windows via WinRM, Docker, Kubernetes/OKD, CI/CD (TeamCity/Bitbucket), "
+                    "Ansible, Terraform, JFrog, Atlassian, Oracle DB, IBM MQ, nginx, "
+                    "VMware, observability, and software development. "
+                    "Has web search for real docs and troubleshooting. "
+                    "Sensitive data (IPs, passwords, tokens, emails, hostnames, paths) "
+                    "is automatically sanitized. The response includes a substitution "
+                    "map so you can restore original values."
                 ),
                 inputSchema={
                     "type": "object",
@@ -161,8 +170,18 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
                         "context": {
                             "type": "string",
                             "description": (
-                                "Optional: sanitized config snippets, error output, "
-                                "logs, or existing code that is relevant."
+                                "Optional: config snippets, error output, "
+                                "logs, or existing code that is relevant. "
+                                "Sensitive data will be sanitized automatically."
+                            ),
+                            "default": "",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "Optional: override the Claude model. "
+                                f"Default: {configured_model}. "
+                                "Use 'claude-haiku-4-5' for fast/cheap queries."
                             ),
                             "default": "",
                         },
@@ -181,6 +200,7 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
 
         problem = str(arguments.get("problem", ""))
         context = str(arguments.get("context", ""))
+        model_override = str(arguments.get("model", "")).strip()
 
         if not problem.strip():
             raise ValueError("'problem' must not be empty")
@@ -198,18 +218,22 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
         else:
             san_log.debug("no sensitive data detected in request")
 
+        use_model = model_override or configured_model
+
         log.info(
-            "calling Claude API (problem len=%d, context len=%d, subs=%d)",
-            len(clean_problem), len(clean_context), len(all_subs),
+            "calling Claude API (model=%s, problem len=%d, context len=%d, subs=%d)",
+            use_model, len(clean_problem), len(clean_context), len(all_subs),
         )
 
         t0 = time.perf_counter()
         try:
-            answer = consult(
+            answer = await asyncio.to_thread(
+                consult,
                 problem=clean_problem,
                 context=clean_context,
                 api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
                 max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
+                model=use_model,
             )
         except Exception as exc:
             elapsed = time.perf_counter() - t0
@@ -235,15 +259,17 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
             elapsed_s=elapsed,
             n_subs=len(all_subs),
         )
-        return [TextContent(type="text", text=answer)]
+
+        sub_header = _format_substitution_header(all_subs)
+        full_response = f"{sub_header}{answer}" if sub_header else answer
+        return [TextContent(type="text", text=full_response)]
 
     return server
 
 
-def _run_mcp(cfg: object) -> None:  # cfg: Config
+def _run_mcp(cfg: object) -> None:
     """Run the MCP stdio server."""
     import mcp.server.stdio
-    import asyncio
 
     server = _build_mcp_server(cfg, mode_label="mcp-stdio")
 
@@ -258,12 +284,13 @@ def _run_mcp(cfg: object) -> None:  # cfg: Config
     asyncio.run(main_async())
 
 
-def _run_sse(cfg: object) -> None:  # cfg: Config
-    """Run the MCP SSE server on port 8765 (for Cline and other MCP clients)."""
+def _run_sse(cfg: object) -> None:
+    """Run the MCP SSE server on port 8765 (for Zed, Cline and other MCP clients)."""
     import json as _json
     import uvicorn
     from mcp.server.sse import SseServerTransport
 
+    log = logging.getLogger("claude_consultant.server")
     mcp_server = _build_mcp_server(cfg, mode_label="mcp-sse")
     sse_transport = SseServerTransport("/messages/")
 
@@ -292,9 +319,6 @@ def _run_sse(cfg: object) -> None:  # cfg: Config
             return
 
         if path == "/sse" and method == "GET":
-            # connect_sse() drives its own HTTP lifecycle (sends http.response.start
-            # and streams http.response.body). We must not send anything after it
-            # returns — the connection is already handled or closed.
             try:
                 async with sse_transport.connect_sse(scope, receive, send) as streams:
                     await mcp_server.run(
@@ -334,24 +358,23 @@ try:
     class ConsultRequest(_BaseModel):
         problem: str
         context: str = ""
+        model: str = ""
 
     class ConsultResponse(_BaseModel):
         answer: str
         sanitized_fields: int
+        substitutions: list[dict[str, str]] = []
 
 except ImportError:
     pass  # pydantic not available in MCP-only installs; HTTP mode will fail at runtime
 
 
 def make_http_app(cfg: object):  # cfg: Config -> FastAPI
-    """Build and return the FastAPI app (does NOT start the server).
-
-    Separated from _run_http so tests can import the app without starting uvicorn.
-    """
+    """Build and return the FastAPI app (does NOT start the server)."""
     from fastapi import FastAPI, Depends, HTTPException, status
     from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-    from claude_consultant.claude_client import consult
+    from claude_consultant.claude_client import consult, DEFAULT_MODEL
     from claude_consultant.sanitizer import Sanitizer
 
     log = logging.getLogger("claude_consultant.server")
@@ -362,8 +385,9 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
     ]
     sanitizer = Sanitizer(custom_patterns=custom or None)
     exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
+    configured_model = cfg.model or DEFAULT_MODEL  # type: ignore[attr-defined]
 
-    app = FastAPI(title="Claude Consultant", version="1.0.0")
+    app = FastAPI(title="Claude Consultant", version="2.0.0")
     bearer_scheme = HTTPBearer(auto_error=False)
 
     def verify_token(
@@ -400,9 +424,11 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
                 sub.pattern_type, sub.start, sub.end, sub.original[:20], sub.token,
             )
 
+        use_model = req.model.strip() or configured_model
+
         log.info(
-            "HTTP /consult: %d substitutions, problem len=%d",
-            len(all_subs), len(clean_problem),
+            "HTTP /consult: model=%s, %d substitutions, problem len=%d",
+            use_model, len(all_subs), len(clean_problem),
         )
 
         t0 = time.perf_counter()
@@ -412,6 +438,7 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
                 context=clean_context,
                 api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
                 max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
+                model=use_model,
             )
         except Exception as exc:
             elapsed = time.perf_counter() - t0
@@ -437,7 +464,14 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
             elapsed_s=elapsed,
             n_subs=len(all_subs),
         )
-        return ConsultResponse(answer=answer, sanitized_fields=len(all_subs))
+
+        sub_list = [
+            {"token": s.token, "original": s.original, "type": s.pattern_type}
+            for s in all_subs
+        ]
+        return ConsultResponse(
+            answer=answer, sanitized_fields=len(all_subs), substitutions=sub_list,
+        )
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -446,7 +480,7 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
     return app
 
 
-def _run_http(cfg: object) -> None:  # cfg: Config
+def _run_http(cfg: object) -> None:
     """Run the FastAPI HTTP server on port 8765."""
     import uvicorn
     app = make_http_app(cfg)
@@ -457,7 +491,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Claude Consultant MCP server")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--http", action="store_true", help="Run HTTP REST server on port 8765")
-    group.add_argument("--sse", action="store_true", help="Run MCP SSE server on port 8765 (for Cline)")
+    group.add_argument("--sse", action="store_true", help="Run MCP SSE server on port 8765 (for Zed/Cline)")
     args = parser.parse_args()
 
     from claude_consultant.config import Config

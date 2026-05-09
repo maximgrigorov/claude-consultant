@@ -101,13 +101,12 @@ class TestConsultTool:
                 max_tokens=cfg.max_tokens,
             )
 
-        # Verify the API was called with the sanitized text (no real IP)
         call_kwargs = mock_client.messages.create.call_args[1]
         user_content = call_kwargs["messages"][0]["content"]
         assert "10.0.0.1" not in user_content
 
     @pytest.mark.asyncio
-    async def test_system_prompt_is_correct(self, tmp_path):
+    async def test_system_prompt_contains_key_domains(self, tmp_path):
         cfg = _make_config(tmp_path)
 
         with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
@@ -124,9 +123,55 @@ class TestConsultTool:
             )
 
         call_kwargs = mock_client.messages.create.call_args[1]
-        assert "RouterOS 7" in call_kwargs["system"]
-        assert "Do not ask clarifying questions" in call_kwargs["system"]
-        assert date.today().isoformat() in call_kwargs["system"]
+        prompt = call_kwargs["system"]
+        assert date.today().isoformat() in prompt
+        assert "RouterOS 7" in prompt
+        assert "RHEL" in prompt
+        assert "Ubuntu" in prompt
+        assert "WinRM" in prompt
+        assert "TeamCity" in prompt
+        assert "OKD" in prompt
+        assert "web search" in prompt.lower()
+        assert "Do not ask clarifying questions" in prompt
+
+    @pytest.mark.asyncio
+    async def test_model_override(self, tmp_path):
+        cfg = _make_config(tmp_path)
+
+        with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
+            mock_client = MockAnthro.return_value
+            mock_client.messages.create.return_value = _make_fake_response("OK")
+
+            from claude_consultant.claude_client import consult
+            consult(
+                problem="test",
+                context="",
+                api_key=cfg.anthropic_api_key,
+                max_tokens=cfg.max_tokens,
+                model="claude-haiku-4-5",
+            )
+
+        call_kwargs = mock_client.messages.create.call_args[1]
+        assert call_kwargs["model"] == "claude-haiku-4-5"
+
+    @pytest.mark.asyncio
+    async def test_default_model_used_when_not_overridden(self, tmp_path):
+        cfg = _make_config(tmp_path)
+
+        with patch("claude_consultant.claude_client.anthropic.Anthropic") as MockAnthro:
+            mock_client = MockAnthro.return_value
+            mock_client.messages.create.return_value = _make_fake_response("OK")
+
+            from claude_consultant.claude_client import consult
+            consult(
+                problem="test",
+                context="",
+                api_key=cfg.anthropic_api_key,
+                max_tokens=cfg.max_tokens,
+            )
+
+        call_kwargs = mock_client.messages.create.call_args[1]
+        assert call_kwargs["model"] == "claude-sonnet-4-6"
 
     @pytest.mark.asyncio
     async def test_context_appended_to_problem(self, tmp_path):

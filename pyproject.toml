@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-consultant"
-version = "1.0.0"
-description = "MCP server that proxies technical questions to Claude Sonnet with PII sanitization"
+version = "2.0.0"
+description = "MCP server that proxies technical questions to Claude with PII sanitization"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=0.40.0",
@@ -14,6 +14,14 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "starlette>=0.40.0",
     "sse-starlette>=1.6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "httpx>=0.27",
+    "ruff>=0.6",
 ]
 
 [project.scripts]

@@ -1,7 +1,7 @@
 """Sanitization pipeline — zero external dependencies.
 
 Detects and replaces sensitive data before it leaves the host.
-Keeps a reversible mapping internally; never exposes it externally.
+Keeps a reversible mapping so callers can restore original values.
 """
 
 from __future__ import annotations
@@ -51,11 +51,9 @@ class Sanitizer:
         """Return (sanitized_text, substitutions).
 
         Substitutions are ordered by position in the original string.
-        The internal mapping allows full reconstruction but is never
-        returned to callers — only the substitution metadata is.
         """
         subs: list[Substitution] = []
-        mapping: dict[str, str] = {}   # token -> original (internal only)
+        mapping: dict[str, str] = {}
         counters: dict[str, int] = {}
 
         result = text
@@ -115,11 +113,33 @@ _SSH_PRIVATE_KEY = _compile(
 )
 
 # WireGuard keys: exactly 44-char base64 (43 chars + '=')
-# They appear as standalone values in config lines, e.g. PrivateKey = <key>
 _WG_KEY = _compile(r"(?<![A-Za-z0-9+/])([A-Za-z0-9+/]{43}=)(?![A-Za-z0-9+/=])")
 
+# Connection strings: protocol://user:password@host patterns, plus JDBC
+_CONNECTION_STRING = _compile(
+    r"(?i)(?:"
+    r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|oracle|mssql|ldaps?|https?)"
+    r"://[^\s\"'`<>]+"
+    r"|jdbc:[a-z:]+@[^\s\"'`<>]+"
+    r")"
+)
+
+# JWT tokens: three base64url segments separated by dots
+_JWT = _compile(
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}=*"
+)
+
+# Email addresses (user@domain)
+_EMAIL = _compile(
+    r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b"
+)
+
+# Home directory paths: /home/username/... — captures the username portion
+_HOME_PATH = _compile(
+    r"/home/[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?:/[^\s,;\"'`\])\}]*)?"
+)
+
 # IPv4: strict octet validation; excludes patterns with literal 'x' placeholders
-# (192.168.x.x is preserved as an example range).
 _IPV4 = _compile(
     r"(?<!\d)(?<!\.)(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}"
     r"(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?!\d)(?!\.)"
@@ -128,9 +148,9 @@ _IPV4 = _compile(
 # IPv6: comprehensive pattern covering full and compressed forms.
 _IPV6 = _compile(
     r"(?:"
-    r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}"                          # full
-    r"|(?:[0-9a-fA-F]{1,4}:){1,7}:"                                        # ends ::
-    r"|:(?::[0-9a-fA-F]{1,4}){1,7}"                                        # starts ::
+    r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}"
+    r"|(?:[0-9a-fA-F]{1,4}:){1,7}:"
+    r"|:(?::[0-9a-fA-F]{1,4}){1,7}"
     r"|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}"
     r"|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}"
     r"|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}"
@@ -151,21 +171,26 @@ _MAC = _compile(
 
 # Passwords in key=value or key: value form (case-insensitive)
 _PASSWORD = _compile(
-    r"(?i)(?:password|passwd|pass|pwd|secret)\s*[=:]\s*\S+",
+    r"(?i)(?:password|passwd|pass|pwd|secret|psk|passphrase)\s*[=:]\s*\S+",
 )
 
 # Bearer tokens and API key assignments
 _API_TOKEN = _compile(
     r"(?i)(?:"
     r"Authorization\s*:\s*Bearer\s+\S+"
-    r"|(?:api[_\-]?key|api[_\-]?token|access[_\-]?token|auth[_\-]?token|token)\s*[=:]\s*\S+"
+    r"|(?:api[_\-]?key|api[_\-]?token|access[_\-]?token|auth[_\-]?token|token"
+    r"|client[_\-]?secret|client[_\-]?id)\s*[=:]\s*\S+"
     r")"
 )
 
-# Generic long base64 strings (40+ chars) that look like encoded secrets.
-# \b ensures we only match stand-alone keywords, not suffixes like "PrivateKey".
+# Generic long base64 strings (40+ chars) that look like encoded secrets
 _PRIVATE_KEY = _compile(
     r"(?i)\b(?:key|secret|private|credential)\s*[=:]\s*([A-Za-z0-9+/]{40,}={0,2})"
+)
+
+# Long hex strings (32+ chars) that look like hashes, tokens, or secrets
+_HEX_SECRET = _compile(
+    r"(?<![a-fA-F0-9])[a-fA-F0-9]{32,}(?![a-fA-F0-9])"
 )
 
 # /etc/ paths that are likely to contain secrets
@@ -175,20 +200,30 @@ _SECRET_PATH = _compile(
 )
 
 # Fully-qualified hostnames: at least three labels (host.sub.tld).
-# Must contain at least one non-numeric label to avoid matching version numbers or IPs.
-# Excluded: pure numbers, common localhost/loopback, lines that are already tokens.
 _HOSTNAME = _compile(
-    r"(?<![<\w])"                        # not already inside a token
+    r"(?<![<\w])"
     r"\b(?!localhost\b)(?!loopback\b)"
     r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?"
     r"\.){2,}"
-    r"[a-zA-Z]{2,}\b"                    # TLD must be all-alpha
+    r"[a-zA-Z]{2,}\b"
 )
 
 
 # ------------------------------------------------------------------ #
 # Post-match filters                                                  #
 # ------------------------------------------------------------------ #
+
+_FILE_EXTENSIONS = frozenset({
+    "yaml", "yml", "json", "toml", "conf", "cfg", "ini", "xml",
+    "example", "sample", "template", "bak", "orig", "old", "new",
+    "md", "txt", "rst", "log", "csv",
+    "py", "go", "rs", "js", "ts", "rb", "java", "c", "h", "cpp", "sh",
+    "html", "css", "scss",
+    "sql", "lock", "sum",
+    "service", "timer", "socket", "target", "mount",
+    "pem", "crt", "key", "csr", "cer",
+})
+
 
 def _is_ipv4_example(text: str) -> bool:
     """Return True if the matched text is a placeholder like 192.168.x.x."""
@@ -200,33 +235,35 @@ def _is_pure_version(text: str) -> bool:
     return all(part.isdigit() for part in text.split('.'))
 
 
-# Wrap each pattern with an optional post-filter
-_COMPILED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("SSH_PRIVATE_KEY", _SSH_PRIVATE_KEY),
-    ("WG_KEY", _WG_KEY),
-    ("IPv4_ADDR", _IPV4),
-    ("IPv6_ADDR", _IPV6),
-    ("MAC_ADDR", _MAC),
-    ("PASSWORD", _PASSWORD),
-    ("API_TOKEN", _API_TOKEN),
-    ("PRIVATE_KEY", _PRIVATE_KEY),
-    ("SECRET_PATH", _SECRET_PATH),
-    ("HOSTNAME", _HOSTNAME),
-]
+def _is_file_extension(text: str) -> bool:
+    """Return True if the match ends with a common file extension."""
+    last_label = text.rsplit(".", 1)[-1].lower()
+    return last_label in _FILE_EXTENSIONS
+
+
+def _is_hex_hash_context(text: str) -> bool:
+    """Return True for hex strings that are plausibly secrets (not color codes etc)."""
+    if len(text) < 32:
+        return False
+    # Reject if it's all zeros or all f's — likely a mask or placeholder
+    if text == "0" * len(text) or text.lower() == "f" * len(text):
+        return False
+    return True
+
 
 # Patterns whose matches must pass additional validation before being kept
 _POST_FILTERS: dict[str, list] = {
     "IPv4_ADDR": [lambda t: not _is_ipv4_example(t)],
     "HOSTNAME": [
         lambda t: not _is_pure_version(t),
-        lambda t: '.' in t,                          # must have at least one dot
-        lambda t: len(t.split('.')) >= 3,            # at least 3 labels
-        lambda t: t.split('.')[-1].isalpha(),        # TLD all-alpha
+        lambda t: '.' in t,
+        lambda t: len(t.split('.')) >= 3,
+        lambda t: t.split('.')[-1].isalpha(),
+        lambda t: not _is_file_extension(t),
     ],
+    "HEX_SECRET": [_is_hex_hash_context],
 }
 
-
-# Monkey-patch _COMPILED_PATTERNS into a filtered version at import time
 
 class _FilteredPattern:
     """Wraps a compiled regex and skips matches that fail post-filters."""
@@ -241,6 +278,25 @@ class _FilteredPattern:
             if all(f(m.group(0)) for f in self._filters):
                 yield m
 
+
+# Order matters: more specific patterns first to win on overlaps.
+_COMPILED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("SSH_PRIVATE_KEY", _SSH_PRIVATE_KEY),
+    ("WG_KEY", _WG_KEY),
+    ("CONNECTION_STRING", _CONNECTION_STRING),
+    ("JWT", _JWT),
+    ("EMAIL", _EMAIL),
+    ("HOME_PATH", _HOME_PATH),
+    ("IPv4_ADDR", _IPV4),
+    ("IPv6_ADDR", _IPV6),
+    ("MAC_ADDR", _MAC),
+    ("PASSWORD", _PASSWORD),
+    ("API_TOKEN", _API_TOKEN),
+    ("PRIVATE_KEY", _PRIVATE_KEY),
+    ("HEX_SECRET", _HEX_SECRET),
+    ("SECRET_PATH", _SECRET_PATH),
+    ("HOSTNAME", _HOSTNAME),
+]
 
 # Replace compiled patterns with filtered wrappers
 _COMPILED_PATTERNS = [

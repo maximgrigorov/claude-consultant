@@ -1,4 +1,4 @@
-"""Configuration loaded from environment variables and optional YAML/JSON file."""
+"""Configuration loaded from environment variables and optional JSON file."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ class Config:
     log_dir: Path
     max_tokens: int
     log_level: str
+    model: str = ""
     consultant_api_token: str = ""
     custom_patterns: list[CustomPattern] = field(default_factory=list)
 
@@ -40,6 +41,7 @@ class Config:
             raise ValueError(f"MAX_TOKENS must be an integer, got: {max_tokens_raw!r}")
 
         log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
+        model = os.environ.get("CONSULTANT_MODEL", "")
         consultant_api_token = os.environ.get("CONSULTANT_API_TOKEN", "")
 
         config_path = os.environ.get("CONSULTANT_CONFIG", "")
@@ -50,6 +52,7 @@ class Config:
             log_dir=log_dir,
             max_tokens=max_tokens,
             log_level=log_level,
+            model=model,
             consultant_api_token=consultant_api_token,
             custom_patterns=custom_patterns,
         )

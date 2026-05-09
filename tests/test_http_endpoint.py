@@ -18,6 +18,7 @@ def _make_config(tmp_path: Path, api_token: str = "test-secret-token") -> Config
         log_dir=tmp_path / "logs",
         max_tokens=256,
         log_level="DEBUG",
+        model="",
         consultant_api_token=api_token,
     )
 
