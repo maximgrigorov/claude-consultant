@@ -17,8 +17,8 @@ with any Hermes model that supports tool calls.
 On the machine that runs Hermes, as the same OS user:
 
 ```bash
-cd /home/mgrigorov/claude-consultant
-python3 -m venv venv
+cd "$HOME/claude-consultant"
+python3.12 -m venv venv
 venv/bin/python -m pip install -e .
 claude auth login
 claude auth status
@@ -28,17 +28,14 @@ Select your Claude Team workspace during login. The server expects `authMethod: 
 With this login, [Anthropic documents](https://support.claude.com/en/articles/15036540)
 that print-mode calls count against plan usage. Workspace overage settings still apply.
 
-Merge this entry into `~/.hermes/config.yaml`. Adjust paths to the installation and ensure
-`claude` (and optionally `codex`) is on the Hermes process PATH.
+From the checkout, register the server in the active Hermes profile. Ensure the Hermes
+process can find `claude` on its PATH. The project requires Python 3.11 or later and
+installs the MCP 1.x SDK used by its server decorators.
 
-```yaml
-mcp_servers:
-  consultant:
-    command: /home/mgrigorov/claude-consultant/venv/bin/claude-consultant
-    timeout: 120
-    env:
-      CONSULTANT_BACKEND: claude-cli
-      LOG_DIR: /home/mgrigorov/claude-consultant/logs
+```bash
+hermes mcp add consultant --command "$PWD/venv/bin/claude-consultant" \
+  --env CONSULTANT_BACKEND=claude-cli CONSULTANT_ENABLE_CODEX=0 "LOG_DIR=$PWD/logs"
+hermes config set mcp_servers.consultant.timeout 120
 ```
 
 Start a new Hermes session and ask it to use `consult_claude` for one short test question.
@@ -49,8 +46,8 @@ For routine use, add this instruction to the agent's prompt:
 > logs or code. Evaluate the advice and use it in your answer. Consult again only when
 > new evidence emerges.
 
-To expose `consult_codex`, log in via `codex login` with ChatGPT and add
-`CONSULTANT_ENABLE_CODEX: "1"` to the same env block. Check with `codex login status`.
+To expose `consult_codex`, log in via `codex login` with ChatGPT and set
+`CONSULTANT_ENABLE_CODEX=1` in the server environment using the Hermes CLI. Check with `codex login status`.
 Each tool calls one provider. Errors and timeouts return to Hermes without a provider fallback.
 The CLI processes start in an empty temporary directory and take the question on stdin.
 Use recent CLI versions supporting the flags in `providers.py`.

@@ -11,11 +11,14 @@ git clone https://github.com/maximgrigorov/claude-consultant.git "$HOME/claude-c
 cd "$HOME/claude-consultant"
 ```
 
+Use an installed Python 3.11 or later. The example uses Python 3.12 explicitly because
+`python3` can still point to Python 3.9 on macOS. Check an existing venv with
+`venv/bin/python --version`; if it is too old, move it aside before creating its replacement.
 From the chosen checkout, run:
 
 ```bash
-python3 --version  # Python 3.11 or later is required
-python3 -m venv venv
+python3.12 --version
+python3.12 -m venv venv
 venv/bin/python -m pip install -e .
 command -v claude
 ```
@@ -24,18 +27,19 @@ If Claude Code is missing, follow Anthropic's installation guide for the current
 
 ## 2. Register the stdio server
 
-Locate the active profile's `config.yaml`, usually `~/.hermes/config.yaml`. Add or update the `mcp_servers.consultant` entry and preserve adjacent entries. Replace the example paths with absolute paths on the host. If Hermes runs as a service or in a container, verify that its process can access those paths. If the CLI is installed in a custom location, set `env.PATH` to the full search path, including the directory containing `claude` and the system directories.
+Use the Hermes CLI in the active profile. Check `hermes mcp list` first. For a new
+registration, run these commands from the checkout:
 
-```yaml
-mcp_servers:
-  consultant:
-    command: /ABS/claude-consultant/venv/bin/claude-consultant
-    timeout: 120
-    env:
-      CONSULTANT_BACKEND: claude-cli
-      CONSULTANT_ENABLE_CODEX: "0"
-      LOG_DIR: /ABS/claude-consultant/logs
+```bash
+hermes mcp add consultant --command "$PWD/venv/bin/claude-consultant" \
+  --env CONSULTANT_BACKEND=claude-cli CONSULTANT_ENABLE_CODEX=0 "LOG_DIR=$PWD/logs"
+hermes config set mcp_servers.consultant.timeout 120
 ```
+
+For an existing registration, verify it with `hermes mcp test consultant`. Use
+`hermes config set` for individual settings that need updating. Preserve any explicit
+Codex opt-in. If Hermes runs as a service or in a container, check that its process
+can access the absolute paths and find `claude` on PATH.
 
 Hermes launches this installation over stdio. Skip the project's systemd unit. Keep Codex disabled on a new installation and preserve the owner's choice if they have already enabled it. When the owner requests Codex, verify the ChatGPT login with `codex login status` and set `CONSULTANT_ENABLE_CODEX: "1"`.
 
