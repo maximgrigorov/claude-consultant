@@ -44,9 +44,10 @@ mcp_servers:
 Start a new Hermes session and ask it to use `consult_claude` for one short test question.
 For routine use, add this instruction to the agent's prompt:
 
-> Решай задачу самостоятельно. Если сомнение может изменить решение, один раз вызови
-> consult_claude. Передай конкретный вопрос, свою гипотезу и минимум нужных логов или кода.
-> Оцени совет и используй его в ответе. Повторяй запрос только при появлении новых данных.
+> Work through the task yourself. If a specific uncertainty could change your decision,
+> call `consult_claude` once. Send the question, your hypothesis, and only the relevant
+> logs or code. Evaluate the advice and use it in your answer. Consult again only when
+> new evidence emerges.
 
 To expose `consult_codex`, log in via `codex login` with ChatGPT and add
 `CONSULTANT_ENABLE_CODEX: "1"` to the same env block. Check with `codex login status`.
