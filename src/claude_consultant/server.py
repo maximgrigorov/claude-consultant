@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import logging
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+from .config import Config
+from .providers import ask
 
 
 def _setup_logging(log_dir: Path, log_level: str) -> logging.Logger:
@@ -119,43 +123,37 @@ def _format_substitution_header(subs: list) -> str:
     return "\n".join(lines)
 
 
-def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
+def _build_mcp_server(cfg: Config, mode_label: str = "mcp"):
     """Build an MCP Server instance with consult_claude tool registered."""
     from mcp.server import Server
     from mcp.types import Tool, TextContent
     import mcp.types as types
 
-    from claude_consultant.claude_client import consult, DEFAULT_MODEL
+    from claude_consultant.claude_client import DEFAULT_MODEL
     from claude_consultant.sanitizer import Sanitizer
 
     log = logging.getLogger("claude_consultant.server")
     san_log = logging.getLogger("claude_consultant.sanitizer")
     custom = [
         (cp.name, cp.regex, cp.token_prefix)
-        for cp in (cfg.custom_patterns or [])  # type: ignore[attr-defined]
+        for cp in (cfg.custom_patterns or [])
     ]
     sanitizer = Sanitizer(custom_patterns=custom or None)
-    exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
+    exchange_log = _ExchangeLog(cfg.log_dir)
 
-    configured_model = cfg.model or DEFAULT_MODEL  # type: ignore[attr-defined]
+    configured_model = cfg.model or (DEFAULT_MODEL if cfg.backend == "api" else "")
 
     server = Server("claude-consultant")
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        return [
+        tools = [
             Tool(
                 name="consult_claude",
                 description=(
-                    "Escalate to a senior DevOps/SRE engineer (Claude) for help with: "
-                    "Linux admin (RHEL/Ubuntu), networking (BGP/OSPF/WireGuard/RouterOS 7), "
-                    "Windows via WinRM, Docker, Kubernetes/OKD, CI/CD (TeamCity/Bitbucket), "
-                    "Ansible, Terraform, JFrog, Atlassian, Oracle DB, IBM MQ, nginx, "
-                    "VMware, observability, and software development. "
-                    "Has web search for real docs and troubleshooting. "
-                    "Sensitive data (IPs, passwords, tokens, emails, hostnames, paths) "
-                    "is automatically sanitized. The response includes a substitution "
-                    "map so you can restore original values."
+                    "Consult Claude once when a specific uncertainty could change your solution. "
+                    "Send the question, your tentative answer and only relevant evidence. "
+                    "Use the returned advice in your own answer. Skip routine tasks."
                 ),
                 inputSchema={
                     "type": "object",
@@ -179,9 +177,7 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
                         "model": {
                             "type": "string",
                             "description": (
-                                "Optional: override the Claude model. "
-                                f"Default: {configured_model}. "
-                                "Use 'claude-haiku-4-5' for fast/cheap queries."
+                                f"Optional model override (default: {configured_model or 'CLI default'})."
                             ),
                             "default": "",
                         },
@@ -191,11 +187,20 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
             )
         ]
 
+        if cfg.enable_codex:
+            schema = copy.deepcopy(tools[0].inputSchema)
+            schema["properties"]["model"]["description"] = "Optional Codex model override."
+            tools.append(Tool(name="consult_codex", inputSchema=schema, description=(
+                "Get an independent Codex opinion only when explicitly requested or when "
+                "a consequential uncertainty remains after consultation. Send minimal context."
+            )))
+        return tools
+
     @server.call_tool()
     async def call_tool(
         name: str, arguments: dict[str, object]
     ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
-        if name != "consult_claude":
+        if name != "consult_claude" and not (cfg.enable_codex and name == "consult_codex"):
             raise ValueError(f"Unknown tool: {name}")
 
         problem = str(arguments.get("problem", ""))
@@ -205,10 +210,7 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
         if not problem.strip():
             raise ValueError("'problem' must not be empty")
 
-        clean_problem, p_subs = sanitizer.sanitize(problem)
-        clean_context, c_subs = sanitizer.sanitize(context)
-
-        all_subs = p_subs + c_subs
+        clean_problem, clean_context, all_subs = sanitizer.sanitize_pair(problem, context)
         if all_subs:
             for sub in all_subs:
                 san_log.info(
@@ -218,26 +220,20 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
         else:
             san_log.debug("no sensitive data detected in request")
 
-        use_model = model_override or configured_model
+        backend = "codex" if name == "consult_codex" else cfg.backend
+        use_model = model_override or ("" if backend == "codex" else configured_model)
 
         log.info(
-            "calling Claude API (model=%s, problem len=%d, context len=%d, subs=%d)",
-            use_model, len(clean_problem), len(clean_context), len(all_subs),
+            "calling %s (model=%s, problem len=%d, context len=%d, subs=%d)",
+            backend, use_model, len(clean_problem), len(clean_context), len(all_subs),
         )
 
         t0 = time.perf_counter()
         try:
-            answer = await asyncio.to_thread(
-                consult,
-                problem=clean_problem,
-                context=clean_context,
-                api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
-                max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
-                model=use_model,
-            )
+            answer = await ask(cfg, backend, clean_problem, clean_context, use_model)
         except Exception as exc:
             elapsed = time.perf_counter() - t0
-            log.error("Claude API call failed: %s", exc)
+            log.error("Consultation failed: %s", exc)
             exchange_log.record(
                 mode=mode_label,
                 problem=clean_problem,
@@ -250,7 +246,7 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
             raise
 
         elapsed = time.perf_counter() - t0
-        log.info("Claude responded (%d chars, %.2fs)", len(answer), elapsed)
+        log.info("Consultant responded (%d chars, %.2fs)", len(answer), elapsed)
         exchange_log.record(
             mode=mode_label,
             problem=clean_problem,
@@ -267,7 +263,7 @@ def _build_mcp_server(cfg: object, mode_label: str = "mcp"):
     return server
 
 
-def _run_mcp(cfg: object) -> None:
+def _run_mcp(cfg: Config) -> None:
     """Run the MCP stdio server."""
     import mcp.server.stdio
 
@@ -284,7 +280,7 @@ def _run_mcp(cfg: object) -> None:
     asyncio.run(main_async())
 
 
-def _run_sse(cfg: object) -> None:
+def _run_sse(cfg: Config) -> None:
     """Run the MCP SSE server on port 8765 (for Zed, Cline and other MCP clients)."""
     import json as _json
     import uvicorn
@@ -348,7 +344,8 @@ def _run_sse(cfg: object) -> None:
                     "headers": [[b"content-type", b"text/plain"]]})
         await send({"type": "http.response.body", "body": b"Not found", "more_body": False})
 
-    uvicorn.run(asgi_app, host="0.0.0.0", port=8765, log_level="warning")
+    host = "127.0.0.1" if cfg.backend == "claude-cli" or cfg.enable_codex else "0.0.0.0"
+    uvicorn.run(asgi_app, host=host, port=8765, log_level="warning")
 
 
 # Module-level Pydantic models so FastAPI can resolve them via get_type_hints()
@@ -369,23 +366,23 @@ except ImportError:
     pass  # pydantic not available in MCP-only installs; HTTP mode will fail at runtime
 
 
-def make_http_app(cfg: object):  # cfg: Config -> FastAPI
+def make_http_app(cfg: Config):  # cfg: Config -> FastAPI
     """Build and return the FastAPI app (does NOT start the server)."""
     from fastapi import FastAPI, Depends, HTTPException, status
     from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-    from claude_consultant.claude_client import consult, DEFAULT_MODEL
+    from claude_consultant.claude_client import DEFAULT_MODEL
     from claude_consultant.sanitizer import Sanitizer
 
     log = logging.getLogger("claude_consultant.server")
     san_log = logging.getLogger("claude_consultant.sanitizer")
     custom = [
         (cp.name, cp.regex, cp.token_prefix)
-        for cp in (cfg.custom_patterns or [])  # type: ignore[attr-defined]
+        for cp in (cfg.custom_patterns or [])
     ]
     sanitizer = Sanitizer(custom_patterns=custom or None)
-    exchange_log = _ExchangeLog(cfg.log_dir)  # type: ignore[attr-defined]
-    configured_model = cfg.model or DEFAULT_MODEL  # type: ignore[attr-defined]
+    exchange_log = _ExchangeLog(cfg.log_dir)
+    configured_model = cfg.model or (DEFAULT_MODEL if cfg.backend == "api" else "")
 
     app = FastAPI(title="Claude Consultant", version="2.0.0")
     bearer_scheme = HTTPBearer(auto_error=False)
@@ -393,7 +390,7 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
     def verify_token(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     ) -> None:
-        expected = cfg.consultant_api_token  # type: ignore[attr-defined]
+        expected = cfg.consultant_api_token
         if not expected:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -414,10 +411,7 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
         if not req.problem.strip():
             raise HTTPException(status_code=400, detail="'problem' must not be empty")
 
-        clean_problem, p_subs = sanitizer.sanitize(req.problem)
-        clean_context, c_subs = sanitizer.sanitize(req.context)
-
-        all_subs = p_subs + c_subs
+        clean_problem, clean_context, all_subs = sanitizer.sanitize_pair(req.problem, req.context)
         for sub in all_subs:
             san_log.info(
                 "sanitized %s at pos %d-%d: replaced %r with %s",
@@ -433,16 +427,10 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
 
         t0 = time.perf_counter()
         try:
-            answer = consult(
-                problem=clean_problem,
-                context=clean_context,
-                api_key=cfg.anthropic_api_key,  # type: ignore[attr-defined]
-                max_tokens=cfg.max_tokens,  # type: ignore[attr-defined]
-                model=use_model,
-            )
+            answer = await ask(cfg, cfg.backend, clean_problem, clean_context, use_model)
         except Exception as exc:
             elapsed = time.perf_counter() - t0
-            log.error("Claude API call failed: %s", exc)
+            log.error("Consultation failed: %s", exc)
             exchange_log.record(
                 mode="http",
                 problem=clean_problem,
@@ -452,10 +440,10 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
                 n_subs=len(all_subs),
                 error=str(exc),
             )
-            raise HTTPException(status_code=502, detail=f"Claude API error: {exc}")
+            raise HTTPException(status_code=502, detail=f"Consultation error: {exc}")
 
         elapsed = time.perf_counter() - t0
-        log.info("Claude responded (%d chars, %.2fs)", len(answer), elapsed)
+        log.info("Consultant responded (%d chars, %.2fs)", len(answer), elapsed)
         exchange_log.record(
             mode="http",
             problem=clean_problem,
@@ -480,7 +468,7 @@ def make_http_app(cfg: object):  # cfg: Config -> FastAPI
     return app
 
 
-def _run_http(cfg: object) -> None:
+def _run_http(cfg: Config) -> None:
     """Run the FastAPI HTTP server on port 8765."""
     import uvicorn
     app = make_http_app(cfg)

@@ -21,7 +21,7 @@ fi
 if [[ ! -f "$INSTALL_DIR/.env" ]]; then
     echo "==> .env not found; copying .env.example"
     cp "$INSTALL_DIR/.env.example" "$INSTALL_DIR/.env"
-    echo "    IMPORTANT: edit $INSTALL_DIR/.env and set ANTHROPIC_API_KEY and CONSULTANT_API_TOKEN"
+    echo "    IMPORTANT: edit $INSTALL_DIR/.env and choose the backend and configure the service account"
 fi
 
 # ------------------------------------------------------------------ #

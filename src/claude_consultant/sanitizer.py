@@ -47,14 +47,23 @@ class Sanitizer:
     # Public API                                                           #
     # ------------------------------------------------------------------ #
 
-    def sanitize(self, text: str) -> tuple[str, list[Substitution]]:
+    def sanitize_pair(self, problem: str, context: str) -> tuple[str, str, list[Substitution]]:
+        """Allocate distinct placeholders across both fields of one request."""
+        counters: dict[str, int] = {}
+        question, question_subs = self.sanitize(problem, counters=counters)
+        evidence, evidence_subs = self.sanitize(context, counters=counters)
+        return question, evidence, question_subs + evidence_subs
+
+    def sanitize(
+        self, text: str, *, counters: dict[str, int] | None = None,
+    ) -> tuple[str, list[Substitution]]:
         """Return (sanitized_text, substitutions).
 
         Substitutions are ordered by position in the original string.
         """
         subs: list[Substitution] = []
-        mapping: dict[str, str] = {}
-        counters: dict[str, int] = {}
+        if counters is None:
+            counters = {}
 
         result = text
         raw_matches: list[tuple[int, int, str, str]] = []
@@ -75,7 +84,6 @@ class Sanitizer:
         for start, end, ptype, original in reversed(filtered):
             counters[ptype] = counters.get(ptype, 0) + 1
             token = f"<{ptype}_{counters[ptype]}>"
-            mapping[token] = original
             subs.append(Substitution(
                 pattern_type=ptype,
                 original=original,

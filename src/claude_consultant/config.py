@@ -26,10 +26,20 @@ class Config:
     consultant_api_token: str = ""
     custom_patterns: list[CustomPattern] = field(default_factory=list)
 
+    backend: str = "api"
+    enable_codex: bool = False
+    cli_timeout: int = 90
+
     @classmethod
     def from_env(cls) -> "Config":
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if not api_key:
+        backend = os.environ.get("CONSULTANT_BACKEND", "api" if api_key else "claude-cli")
+        if backend not in {"claude-cli", "api"}:
+            raise ValueError("CONSULTANT_BACKEND must be claude-cli or api")
+        timeout = int(os.environ.get("CONSULTANT_CLI_TIMEOUT", "90"))
+        if timeout <= 0:
+            raise ValueError("CONSULTANT_CLI_TIMEOUT must be positive")
+        if backend == "api" and not api_key:
             raise ValueError("ANTHROPIC_API_KEY environment variable is required")
 
         log_dir = Path(os.environ.get("LOG_DIR", "/home/mgrigorov/claude-consultant/logs"))
@@ -55,6 +65,9 @@ class Config:
             model=model,
             consultant_api_token=consultant_api_token,
             custom_patterns=custom_patterns,
+            backend=backend,
+            cli_timeout=timeout,
+            enable_codex=os.environ.get("CONSULTANT_ENABLE_CODEX") == "1",
         )
 
     @staticmethod

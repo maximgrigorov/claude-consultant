@@ -1,22 +1,62 @@
 # Claude Consultant
 
-An MCP server that proxies technical questions to Claude Sonnet (`claude-sonnet-4-6`),
-acting as a senior network engineer / Linux / RouterOS 7 expert.
+An MCP server for on-demand technical second opinions. Hermes sends a focused question
+and relevant excerpts to a locally installed Claude Code CLI. The CLI sends the sanitized
+prompt to Claude, and Hermes receives the answer as a tool result. Codex CLI is optional.
+The original Anthropic API backend remains available.
 
-Before forwarding any request to the Claude API, the server automatically detects
-and masks sensitive data (IP addresses, MAC addresses, WireGuard keys, passwords,
-Bearer tokens, SSH private keys, hostnames, and secret file paths).
+## Hermes with Claude Team
 
----
+On the machine that runs Hermes, as the same OS user:
 
-## Quick start
+```bash
+cd /home/mgrigorov/claude-consultant
+python3 -m venv venv
+venv/bin/python -m pip install -e .
+claude auth login
+claude auth status
+```
+
+Select your Claude Team workspace during login. The server expects `authMethod: claude.ai`.
+With this login, [Anthropic documents](https://support.claude.com/en/articles/15036540)
+that print-mode calls count against plan usage. Workspace overage settings still apply.
+
+Merge this entry into `~/.hermes/config.yaml`. Adjust paths to the installation and ensure
+`claude` (and optionally `codex`) is on the Hermes process PATH.
+
+```yaml
+mcp_servers:
+  consultant:
+    command: /home/mgrigorov/claude-consultant/venv/bin/claude-consultant
+    timeout: 120
+    env:
+      CONSULTANT_BACKEND: claude-cli
+      LOG_DIR: /home/mgrigorov/claude-consultant/logs
+```
+
+Start a new Hermes session and ask it to use `consult_claude` for one short test question.
+For routine use, add this instruction to the agent's prompt:
+
+> Решай задачу самостоятельно. Если сомнение может изменить решение, один раз вызови
+> consult_claude. Передай конкретный вопрос, свою гипотезу и минимум нужных логов или кода.
+> Оцени совет и используй его в ответе. Повторяй запрос только при появлении новых данных.
+
+To expose `consult_codex`, log in via `codex login` with ChatGPT and add
+`CONSULTANT_ENABLE_CODEX: "1"` to the same env block. Check with `codex login status`.
+Each tool calls one provider. Errors and timeouts return to Hermes without a provider fallback.
+The CLI processes start in an empty temporary directory and take the question on stdin.
+Use recent CLI versions supporting the flags in `providers.py`.
+
+## Existing systemd installation (SSE)
 
 ```bash
 cd /home/mgrigorov/claude-consultant
 cp .env.example .env
-# Edit .env — set ANTHROPIC_API_KEY and CONSULTANT_API_TOKEN
+# Configure .env and make the chosen backend available to the systemd service user
 sudo bash install.sh
 ```
+
+SSE binds to loopback when a CLI backend is available. For local Hermes, use stdio above.
 
 ---
 
@@ -35,10 +75,12 @@ cp .env.example .env
 pytest -v
 
 # stdio MCP mode (for MCP clients like Claude Code)
-source .env && claude-consultant
+set -a; source .env; set +a
+claude-consultant
 
 # HTTP mode (for testing with curl)
-source .env && claude-consultant --http
+set -a; source .env; set +a
+claude-consultant --http
 ```
 
 ---
@@ -69,13 +111,19 @@ claude-consultant/
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `ANTHROPIC_API_KEY` | Yes | — | Anthropic API key |
+| `CONSULTANT_BACKEND` | No | See below | `claude-cli` or `api` |
+| `CONSULTANT_ENABLE_CODEX` | No | `0` | Set to `1` to expose the Codex MCP tool |
+| `CONSULTANT_CLI_TIMEOUT` | No | `90` | Seconds per CLI consultation, including auth check |
+| `ANTHROPIC_API_KEY` | API mode | — | Anthropic API key |
 | `CONSULTANT_API_TOKEN` | HTTP mode | — | Bearer token for HTTP endpoint |
 | `LOG_DIR` | No | `./logs` | Directory for log files |
-| `MAX_TOKENS` | No | `2048` | Max tokens in Claude response |
+| `MAX_TOKENS` | No | `2048` | API backend output token limit |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 
 ---
+
+An existing installation with an API key and no backend setting keeps using the API.
+A keyless installation defaults to Claude CLI. Set the backend explicitly in Hermes.
 
 ## MCP tool: `consult_claude`
 
@@ -144,7 +192,7 @@ The following patterns are detected and replaced **before** any data leaves the 
 RFC 1918 example ranges (`192.168.x.x/24`), RouterOS commands, error messages.
 
 Every substitution is logged to `logs/sanitization.log` with pattern type and
-character position. The internal reverse mapping is never serialised or transmitted.
+character position. The reverse mapping is returned to the calling client.
 
 ---
 
@@ -173,5 +221,5 @@ sudo journalctl -u claude-consultant -f
 - The `.env` file is read by systemd's `EnvironmentFile=` directive; never committed to git.
 - HTTP mode enforces Bearer token authentication on every request.
 - systemd unit runs with `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`.
-- The sanitization reverse mapping exists only in process memory and is discarded after
-  each request — it is never logged, returned, or persisted.
+- Protect the log directory. Exchange logs contain sanitized prompts and answers, and
+  sanitization logs can include fragments of original values.
