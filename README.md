@@ -5,7 +5,14 @@ and relevant excerpts to a locally installed Claude Code CLI. The CLI sends the 
 prompt to Claude, and Hermes receives the answer as a tool result. Codex CLI is optional.
 The original Anthropic API backend remains available.
 
-## Hermes with Claude Team
+## Let Hermes configure itself
+
+Give Hermes the [self-setup instructions](docs/hermes-setup.md). They cover installing the
+stdio server and the [consult-on-doubt skill](skills/consult-on-doubt/SKILL.md) in the active
+Hermes profile, verifying discovery, and making one short end-to-end call. The setup works
+with any Hermes model that supports tool calls.
+
+## Manual Hermes setup with Claude Team
 
 On the machine that runs Hermes, as the same OS user:
 
